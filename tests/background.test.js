@@ -6,11 +6,12 @@ const { harness } = require('./background-harness');
 const seed = () => ({ catalog: catalogFixture(), selectionDraft: { catalogRevision: 'r1', selectedIds: ['one'] } });
 const start = (h, ids = ['one']) => h.request('startExport', { scope: 'selected', catalogRevision: 'r1', selectedIds: ids, exportType: 'md' });
 
-function apiFetcher({ broken = false, empty = false } = {}) {
+function apiFetcher({ broken = false, empty = false, spaces = { spaces: [] }, pinned = { spaces: [] } } = {}) {
   return async rawUrl => {
     const url = new URL(rawUrl);
     let body;
-    if (url.pathname.includes('spaces')) body = { spaces: [] };
+    if (url.pathname.endsWith('/pinned_spaces')) body = pinned;
+    else if (url.pathname.endsWith('/spaces')) body = spaces;
     else if (broken && url.searchParams.get('folder') === 'a') return { ok: false, status: 503, statusText: 'Unavailable' };
     else if (!url.searchParams.has('folder')) body = empty ? [] : [
       { guid: 'a', name: '同名', type: 'folder' }, { guid: 'b', name: '同名', type: 'folder' }, { guid: 'empty', name: '空目录', type: 'folder' }
@@ -120,6 +121,71 @@ test('子目录扫描失败时不发布部分目录、不丢弃已有选择', as
   assert.equal(h.storage.catalog.revision, 'r1');
   assert.deepEqual(h.storage.selectionDraft.selectedIds, ['one']);
   assert.equal((await h.request('getUiState')).data.isScanning, false);
+});
+
+test('没有团队空间时，空响应不阻断个人目录扫描和全量导出', async () => {
+  for (const spaces of [{ spaces: null }, {}, { next: '', total: 0 }, [], null]) {
+    const h = await harness({}, apiFetcher({ spaces }));
+    const result = await h.request('getFileInfo');
+    assert.equal(result.success, true, JSON.stringify(spaces));
+    assert.equal(result.data.catalogTotal, 2);
+    assert.equal(result.data.catalogTeamTotal, 0);
+    assert.equal((await h.request('startExport', { scope: 'all', exportType: 'auto' })).success, true);
+    await h.finish();
+    assert.deepEqual(h.requested, ['doc1', 'doc2']);
+  }
+});
+
+test('普通和置顶列表独立处理空结果，合并分页并按团队 ID 去重', async () => {
+  const team = { guid: 'team', name: '团队' };
+  const pinned = { guid: 'pinned', name: '置顶' };
+  for (const [spaces, pinnedSpaces, expected] of [
+    [{ spaces: null }, { spaces: [pinned] }, ['置顶']],
+    [{ spaces: [team] }, { spaces: null }, ['团队']],
+    [{ spaces: [team], next: '/panda-api/file/spaces?page=2' }, [team], ['团队', '置顶']]
+  ]) {
+    const fetcher = apiFetcher({ spaces, pinned: pinnedSpaces, empty: true });
+    const h = await harness({}, url => url.endsWith('?page=2')
+      ? { ok: true, json: async () => ({ spaces: [pinned] }) }
+      : fetcher(url));
+    const result = await h.request('getFileInfo');
+    assert.equal(result.success, true, result.error);
+    assert.deepEqual(h.storage.catalog.files.map(file => file.folderPath), expected.map(name => '团队空间/' + name));
+  }
+});
+
+test('团队接口格式异常或返回业务错误时保留原目录和勾选', async () => {
+  for (const options of [
+    { spaces: { spaces: 'invalid' } },
+    { spaces: { spaces: [{ name: '缺少 ID' }] } },
+    { spaces: { errorCode: 403, spaces: null } },
+    { spaces: { success: false, spaces: [] } },
+    { spaces: { total: 1, spaces: null } },
+    { spaces: { spaces: null, next: '/panda-api/file/spaces?page=2' } },
+    { pinned: { error: '无权限' } }
+  ]) {
+    const h = await harness(seed(), apiFetcher(options));
+    assert.equal((await h.request('getFileInfo')).success, false);
+    assert.deepEqual(h.storage.catalog, seed().catalog);
+    assert.deepEqual(h.storage.selectionDraft, seed().selectionDraft);
+  }
+});
+
+test('团队接口首页可返回 HTTP 204，后续页缺失或请求失败仍中止刷新', async () => {
+  const next = '/panda-api/file/spaces?page=2';
+  for (const [status, paged, success] of [[204, false, true], [204, true, false], [403, false, false], [503, true, false]]) {
+    const fetcher = apiFetcher({ spaces: { spaces: [{ guid: 'team', name: '团队' }], next } });
+    const h = await harness(seed(), url => url.endsWith(paged ? next : '/spaces?orderBy=updatedAt')
+      ? { ok: status === 204, status }
+      : fetcher(url));
+    const result = await h.request('getFileInfo');
+    assert.equal(result.success, success, `HTTP ${status}, paged=${paged}`);
+    if (!success) {
+      assert.deepEqual(h.storage.catalog, seed().catalog);
+      assert.deepEqual(h.storage.selectionDraft, seed().selectionDraft);
+    }
+    if (status === 403) assert.match(result.error, /无权访问/);
+  }
 });
 
 test('真正空目录扫描成功，清除旧选择且不能开始空任务', async () => {

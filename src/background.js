@@ -396,6 +396,33 @@ async function handleTogglePause(data) {
   if (!exportState.isPaused) runExport();
 }
 
+async function fetchSpacePage(url, label, firstPage = true) {
+  const response = await makeRequest(url);
+  if (!response.ok) throw new Error(`${label}: HTTP ${response.status}`);
+  const data = response.status === 204 ? null : await response.json();
+  if (data?.error || data?.success === false || (data?.errorCode && Number(data.errorCode) !== 0)) {
+    throw new Error(`${label}接口返回错误`);
+  }
+  const spaces = Array.isArray(data) ? data : data?.spaces;
+  if (Array.isArray(spaces) && spaces.every(space => space?.guid)) {
+    return { spaces, next: data.next };
+  }
+
+  // 无团队时首页可能省略列表，但不能把未知响应或缺失的后续页当作扫描完成。
+  if (firstPage && data === null) return { spaces: [] };
+  if (firstPage && typeof data === 'object') {
+    const empty = Object.entries(data).every(([key, value]) => {
+      if (key === 'spaces') return value === null;
+      if (key === 'next') return value === null || value === '';
+      if (key === 'total' || key === 'count') return value === 0;
+      if (key === 'hasMore') return value === false;
+      return false;
+    });
+    if (empty) return { spaces: [] };
+  }
+  throw new Error(`${label}格式无效`);
+}
+
 // 获取所有文件列表
 async function getAllFiles() {
   const allFiles = [];
@@ -415,22 +442,9 @@ async function getAllFiles() {
       try {
         if (visitedPages.has(nextUrl)) throw new Error('团队空间分页存在循环');
         visitedPages.add(nextUrl);
-        const response = await makeRequest(nextUrl);
-        if (!response.ok) {
-          issues.push(`团队空间列表: HTTP ${response.status}`);
-          sendLog(`获取团队空间列表失败: HTTP ${response.status}，继续尝试获取置顶空间...`);
-          break;
-        }
-        const data = await response.json();
-        if (Array.isArray(data.spaces)) {
-          data.spaces.forEach(space => {
-            if (space.guid) {
-              spacesMap.set(space.guid, space);
-            }
-          });
-        }
-        if (!Array.isArray(data.spaces)) throw new Error('团队空间列表格式无效');
-        nextUrl = data.next ? (data.next.startsWith('http') ? data.next : `https://shimo.im${data.next}`) : '';
+        const { spaces, next } = await fetchSpacePage(nextUrl, '团队空间列表', visitedPages.size === 1);
+        for (const space of spaces) spacesMap.set(space.guid, space);
+        nextUrl = next ? (next.startsWith('http') ? next : `https://shimo.im${next}`) : '';
       } catch (error) {
         issues.push(error.message);
         sendLog(`获取团队空间列表时出错: ${error.message}，继续尝试获取置顶空间...`);
@@ -440,22 +454,9 @@ async function getAllFiles() {
     
     // 2. 获取置顶团队空间列表
     try {
-      const pinnedResponse = await makeRequest(SHIMO_API.PINNED_SPACE);
-      if (pinnedResponse.ok) {
-        const pinnedData = await pinnedResponse.json();
-        if (Array.isArray(pinnedData.spaces)) {
-          pinnedData.spaces.forEach(space => {
-            if (space.guid) {
-              spacesMap.set(space.guid, space);
-            }
-          });
-          sendLog(`从置顶空间接口获取到 ${pinnedData.spaces.length} 个空间`);
-        }
-        if (!Array.isArray(pinnedData.spaces)) throw new Error('置顶空间列表格式无效');
-      } else {
-        issues.push(`置顶空间列表: HTTP ${pinnedResponse.status}`);
-        sendLog(`获取置顶空间列表失败: HTTP ${pinnedResponse.status}`);
-      }
+      const { spaces } = await fetchSpacePage(SHIMO_API.PINNED_SPACE, '置顶空间列表');
+      for (const space of spaces) spacesMap.set(space.guid, space);
+      sendLog(`从置顶空间接口获取到 ${spaces.length} 个空间`);
     } catch (error) {
       issues.push(error.message);
       sendLog(`获取置顶空间列表时出错: ${error.message}`);
